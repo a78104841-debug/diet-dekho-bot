@@ -227,6 +227,11 @@ function parseReply(rawReply, interactionId = null) {
   // Strict Zero-Emoji Guard on parsed model reply
   cleanReplyText = stripEmojis(cleanReplyText);
 
+  // LLM Safety-Refusal Guard: Never let "I'm sorry, but I can't comply with that request." reach WhatsApp!
+  if (/i['’]?m sorry,?\s*(but\s*)?i\s*can['’]?t\s*comply|i\s*cannot\s*comply|i\s*cannot\s*fulfill|as an ai language model/i.test(cleanReplyText)) {
+    throw new Error('LLM returned safety refusal boilerplate');
+  }
+
   return {
     replyText: cleanReplyText,
     leadData: leadData,

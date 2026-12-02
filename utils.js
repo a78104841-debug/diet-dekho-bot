@@ -93,7 +93,11 @@ function cleanHumanName(rawName) {
     /\bmarket/i, /\bbazaar/i, /\bmart/i, /\bcent(er|re)/i, /\bclinic/i, /\bhospital/i, /\bpharmac/i, /\bmedico/i, /\bmedical/i,
     /\bstationer/i, /\bauto\b/i, /\bmotor/i, /\belectrical/i, /\bhardware/i, /\bpropert/i, /\brealt/i, /\bestate/i, /\bbroker/i,
     /\bofficial/i, /\bpage\b/i, /\bchannel/i, /\bhub\b/i, /\bworld\b/i, /\bzone\b/i, /\bpoint\b/i, /\bclub\b/i, /\bfoundation/i, /\btrust\b/i,
-    /\bcustomer/i, /\blead\b/i, /\bwhatsapp/i, /\bunknown/i, /\badmin/i, /\bowner/i, /\bhelpdesk/i, /\bcompany/i, /\binfo\b/i
+    /\bcustomer/i, /\blead\b/i, /\bwhatsapp/i, /\bunknown/i, /\badmin/i, /\bowner/i, /\bhelpdesk/i, /\bcompany/i, /\binfo\b/i,
+    /\bom\s+mani/i, /\bp[ae]?dme\b/i, /\bnamah\b/i, /\bshivay\b/i, /\bwaheguru\b/i, /\bhamdulillah\b/i,
+    /\ballah/i, /\bakbar\b/i, /\bhu\s+akbar/i, /\bshri\s*krishna/i, /\bjai\s*shri/i, /\bjai\s*mata/i, /\bjai\s*hind/i,
+    /\bradhe/i, /\bhar\s+har/i, /\bmahadev/i, /\bbholenath/i, /\bram\s+ram/i, /\bsatnam/i,
+    /\bbismillah/i, /\bmashallah/i, /\binshallah/i, /\bkhuda/i, /\bbhagwan/i, /\bjesus/i, /\bchrist/i, /\bgod\b/i
   ];
 
   for (const pattern of businessPatterns) {
@@ -471,12 +475,34 @@ function handleDeterministicFallback(session, incomingText) {
   };
 }
 
+/**
+ * Strictly detects customer language from incoming text.
+ * - 'hi': Devanagari script OR explicit request to speak in Hindi
+ * - 'hinglish': Roman Hindi / Hinglish words
+ * - 'en': Default English
+ *
+ * @param {string} text
+ * @returns {'en'|'hi'|'hinglish'}
+ */
+function detectCustomerLanguage(text = '') {
+  const raw = String(text || '');
+  const normalized = raw.trim().toLowerCase();
+  if (/[\u0900-\u097F]/.test(raw) || /\b(hindi me|hindi mein|in hindi|hindi please)\b/i.test(normalized)) {
+    return 'hi';
+  }
+  if (/\b(haan|nahi|nhi|theek|baje|subah|shaam|dopahar|mera|meri|mujhe|hai|hain|kuch|pet|charbi|wazan|vajan|saal|aaj|kal|turant|kitna|kaise|batao|kya|karna|krna|chahiye|bhai|yaar|ji|kro|karo|bhejo|bolo|bata|samajh|mehnga|mehenga|paise)\b/i.test(normalized)) {
+    return 'hinglish';
+  }
+  return 'en';
+}
+
 module.exports = {
   getISTTimeInfo,
   cleanHumanName,
   stripEmojis,
   getSuggestedCallSlots,
   extractVitalsDeterministically,
-  handleDeterministicFallback
+  handleDeterministicFallback,
+  detectCustomerLanguage
 };
 

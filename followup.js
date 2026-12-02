@@ -1,7 +1,6 @@
 const axios = require('axios');
-const { generateGeminiReply } = require('./gemini');
 const { sendWhatsAppMessage, sendWhatsAppImage } = require('./whatsapp');
-const { stripEmojis } = require('./utils');
+const { stripEmojis, detectCustomerLanguage } = require('./utils');
 
 // 5 Curated, high-converting client transformation photos (~100 KB each)
 const TRANSFORMATION_PHOTOS = [
@@ -153,49 +152,46 @@ async function checkAndExecuteDueFollowups(sessions, saveSessionsToDisk) {
       session.followupCount = (session.followupCount || 0) + 1;
 
       // CRO Master Strategy:
-      // When customer stopped at Step 1 (awaiting vitals):
-      // Instead of repetitive marketing photos asking for a 3-field form, send a low-friction physical pain-point question (Belly fat / Fatigue / Thyroid).
-      // When customer stopped at booking: send a warm clinical nutritionist slot reservation reminder.
+      // 1. Respect strict language mirroring (never switch an English customer to Hindi!).
+      // 2. When stopped at Step 1 (awaiting vitals): send low-friction physical pain-point question.
+      // 3. When stopped at booking: create urgency ("1 slot available today, would you like me to book it?") instead of falsely saying "slot is reserved".
       const isAwaitingHeightWeight = !session.leadData?.current_weight && !session.leadData?.height;
       const cleanName = session.leadData?.name || null;
-      const salutation = cleanName ? `${cleanName} जी` : 'जी';
+
+      // Determine customer's language from session.leadData.language or recent user messages
+      let lang = session.leadData?.language;
+      if (!lang) {
+        const userMsgs = (session.history || []).filter(m => m.role === 'user').map(m => m.text).join(' ');
+        lang = detectCustomerLanguage(userMsgs);
+      }
+      if (!['en', 'hi', 'hinglish'].includes(lang)) lang = 'en';
 
       try {
-        let followUpInstruction;
-        let fallbackText;
+        let outboundText = '';
 
         if (isAwaitingHeightWeight) {
-          // Low-friction visceral pain-point hook (proven 3x higher revival conversion)
-          followUpInstruction = `[CRITICAL SYSTEM DIRECTIVE:
-The prospect paused after expressing interest in weight loss. Do NOT ask for age/weight/height again like an official form.
-Write a warm, caring 1-on-1 WhatsApp message asking about their main struggle:
-"नमस्ते ${salutation}! क्या आप मुख्य रूप से पेट की चर्बी (Belly Fat), वज़न बढ़ने की वजह से सुस्ती/थकान, या किसी खास मेडिकल परेशानी (जैसे थायरॉइड/PCOD) को ठीक करना चाहते हैं?"
-Keep it natural, friendly Hindi/Hinglish, zero emojis, strictly 2 lines.]`;
-
-          fallbackText = `नमस्ते ${salutation}! क्या आप मुख्य रूप से पेट की चर्बी (Belly Fat), वज़न बढ़ने की वजह से सुस्ती/थकान, या किसी खास मेडिकल परेशानी (जैसे थायरॉइड/PCOD) को ठीक करना चाहते हैं?`;
+          if (lang === 'en') {
+            const greetingName = cleanName ? `Hi ${cleanName}!` : 'Hi!';
+            outboundText = `${greetingName} Are you mainly looking to reduce stubborn belly fat, low energy/fatigue, or manage a health condition like Thyroid or PCOD?`;
+          } else if (lang === 'hinglish') {
+            const salutation = cleanName ? `${cleanName} ji` : 'ji';
+            outboundText = `Namaste ${salutation}! Kya aap mainly belly fat (pet ki charbi), thakaan/low energy, ya kisi medical issue (jaise Thyroid/PCOD) ko theek karna chahte hain?`;
+          } else {
+            const salutation = cleanName ? `${cleanName} जी` : 'जी';
+            outboundText = `नमस्ते ${salutation}! क्या आप मुख्य रूप से पेट की चर्बी (Belly Fat), वज़न बढ़ने की वजह से सुस्ती/थकान, या किसी खास मेडिकल परेशानी (जैसे थायरॉइड/PCOD) को ठीक करना चाहते हैं?`;
+          }
         } else {
-          // Warm clinical reservation reminder
-          followUpInstruction = `[CRITICAL SYSTEM DIRECTIVE:
-The prospect shared details or paused during appointment scheduling.
-Write a warm, respectful 2-line WhatsApp reminder from Diet Dekho:
-"नमस्ते ${salutation}! हमारे सीनियर हेल्थ कोच के साथ आपकी 10-मिनट की फ्री डाइट असेसमेंट कॉल का स्लॉट रिज़र्व है। क्या आज दोपहर या शाम में 10 मिनट बात करना संभव होगा?"
-Keep it natural, zero emojis, strictly under 2 lines.]`;
-
-          fallbackText = `नमस्ते ${salutation}! हमारे सीनियर हेल्थ कोच के साथ आपकी 10-मिनट की फ्री डाइट असेसमेंट कॉल का स्लॉट रिज़र्व है। क्या आज दोपहर या शाम में 10 मिनट बात करना संभव होगा?`;
-        }
-
-        let outboundText = '';
-        try {
-          const { replyText } = await generateGeminiReply(
-            session.history,
-            followUpInstruction,
-            session.leadData,
-            session.interactionId
-          );
-          outboundText = replyText || fallbackText;
-        } catch (aiErr) {
-          console.warn(`[Follow-up AI Error] Using resilient fallback for ${phone}:`, aiErr.message);
-          outboundText = fallbackText;
+          // Urgency-driven available slot prompt (never falsely claim a slot is reserved)
+          if (lang === 'en') {
+            const greetingName = cleanName ? `Hi ${cleanName}!` : 'Hi!';
+            outboundText = `${greetingName} We currently have 1 slot available today for your 10-minute free diet assessment call with our Senior Health Coach. Would you like me to book that slot for you?`;
+          } else if (lang === 'hinglish') {
+            const salutation = cleanName ? `${cleanName} ji` : 'ji';
+            outboundText = `Namaste ${salutation}! Hamare Senior Health Coach ke sath 10-minute ki free diet assessment call ke liye abhi aaj ka ek slot available hai. Kya main yeh slot aapke liye book kar doon?`;
+          } else {
+            const salutation = cleanName ? `${cleanName} जी` : 'जी';
+            outboundText = `नमस्ते ${salutation}! हमारे सीनियर हेल्थ कोच के साथ 10-मिनट की फ्री डाइट असेसमेंट कॉल के लिए अभी आज का एक स्लॉट उपलब्ध (Available) है। क्या मैं यह स्लॉट आपके लिए बुक कर दूँ?`;
+          }
         }
 
         // Strict Zero-Emoji Filter
@@ -203,9 +199,8 @@ Keep it natural, zero emojis, strictly under 2 lines.]`;
 
         if (outboundText) {
           await sendWhatsAppMessage(phone, outboundText);
-          console.log(`✅ [Follow-up Delivered] Sent to ${phone}: "${outboundText.substring(0, 80)}..."`);
+          console.log(`✅ [Follow-up Delivered] Sent (${lang}) to ${phone}: "${outboundText.substring(0, 80)}..."`);
 
-          session.history.push({ role: 'user', text: followUpInstruction });
           session.history.push({ role: 'model', text: outboundText });
           if (session.history.length > 20) session.history = session.history.slice(-20);
         }

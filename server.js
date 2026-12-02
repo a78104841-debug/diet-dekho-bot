@@ -7,7 +7,7 @@ const { generateGeminiReply } = require('./gemini');
 const { sendWhatsAppMessage } = require('./whatsapp');
 const { pushLeadToNeoDove } = require('./neodove');
 const { scheduleFollowup, cancelFollowup, checkAndExecuteDueFollowups } = require('./followup');
-const { getISTTimeInfo, cleanHumanName, stripEmojis, getSuggestedCallSlots, extractVitalsDeterministically, handleDeterministicFallback } = require('./utils');
+const { getISTTimeInfo, cleanHumanName, stripEmojis, getSuggestedCallSlots, extractVitalsDeterministically, handleDeterministicFallback, detectCustomerLanguage } = require('./utils');
 
 const app = express();
 app.use(express.json());
@@ -244,6 +244,16 @@ app.post('/webhook', async (req, res) => {
     const session = getSession(senderPhone);
     session.leadData = session.leadData || {};
 
+    // Track customer's preferred language strictly:
+    // Start as 'en' (English first message). Only switch to 'hi' or 'hinglish' if customer writes in Hindi/Hinglish or requests Hindi.
+    const detectedLang = detectCustomerLanguage(incomingText);
+    if (!session.leadData.language) {
+      session.leadData.language = 'en';
+    }
+    if (detectedLang === 'hi' || detectedLang === 'hinglish') {
+      session.leadData.language = detectedLang;
+    }
+
     // Capture and clean Finbite sender name (filter weird/business/emoji handles)
     if (senderName && typeof senderName === 'string' && senderName.trim().length > 0 && senderName.trim().toLowerCase() !== 'unknown') {
       session.leadData.finbiteRawName = senderName.trim();
@@ -352,13 +362,17 @@ app.post('/webhook', async (req, res) => {
         return;
       }
 
-      // B. Check for Reschedule Request
+      // B. Check for Reschedule Request OR Explicit New Time (e.g. "5pm", "change to 5:30")
       const isReschedule = /change|badal|dusra time|reschedule|koi aur time|dusre time|agli baar|agle din/i.test(normalizedInput);
+      const isDirectNewTime = /^(\d{1,2}(?::\d{2})?\s*(?:am|pm|baje)|(?:kal|aaj)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|baje)?)$/i.test(normalizedInput);
       const slotMatch = normalizedInput.match(/(\d{1,2}(?::\d{2})?\s*(?:am|pm|baje)?|subah|dopahar|shaam|kal|aaj)/i);
-      if (isReschedule && slotMatch) {
-        const newSlot = slotMatch[0];
+      if ((isReschedule || isDirectNewTime) && slotMatch) {
+        const newSlot = incomingText.trim();
         session.leadData.preferred_call_time = newSlot;
-        const rescheduleReply = `ज़रूर! मैंने आपकी कॉल का समय बदलकर ${newSlot} कर दिया है। हमारे सीनियर हेल्थ एक्सपर्ट आपसे इसी समय पर बात करेंगे।`;
+        const lang = session.leadData.language || 'en';
+        const rescheduleReply = lang === 'en'
+          ? `Got it! I have updated your 10-minute consultation call to ${newSlot}. Our Senior Health Expert will call you at that time.`
+          : `ज़रूर! मैंने आपकी कॉल का समय बदलकर ${newSlot} कर दिया है। हमारे सीनियर हेल्थ एक्सपर्ट आपसे इसी समय पर बात करेंगे।`;
         session.history.push({ role: 'user', text: incomingText });
         session.history.push({ role: 'model', text: rescheduleReply });
         session.lastUpdated = new Date();
@@ -372,19 +386,13 @@ app.post('/webhook', async (req, res) => {
       const isPricingQuery = /\b(charges?|fees?|price|pricing|cost|kitna lagega|kitne paise|kitna charge|kitni fees|plan price|rate|subscription|package)\b/i.test(normalizedInput);
       if (isPricingQuery) {
         console.log(`💰 [Booked Lead Pricing Query] User ${senderPhone} asked about charges: "${incomingText}". Providing official 12-plans explanation.`);
-        const callTime = session.leadData.preferred_call_time || 'तय समय';
-
-        // Language detection
-        const hasDevanagari = /[\u0900-\u097F]/.test(incomingText || '');
-        const hasHinglish = /\b(haan|nahi|nhi|theek|baje|subah|shaam|dopahar|mera|meri|mujhe|hai|hain|kuch|pet|chabi|wazan|vajan|saal|aaj|kal|turant|kitna|kaise|batao)\b/i.test(normalizedInput);
-        const isHindi = hasDevanagari;
-        const isHinglish = !hasDevanagari && hasHinglish;
-        const isEnglish = !isHindi && !isHinglish;
+        const callTime = session.leadData.preferred_call_time || 'scheduled time';
+        const lang = session.leadData.language || detectCustomerLanguage(incomingText);
 
         let pricingReply;
-        if (isEnglish) {
+        if (lang === 'en') {
           pricingReply = `Diet Dekho has 12 different diet plans, and each one is customized to your health profile and goals. When our team calls you (${callTime}), they will guide you on which plan suits you best, what benefits you can expect, and the pricing. If you like everything, you can join right away.`;
-        } else if (isHinglish) {
+        } else if (lang === 'hinglish') {
           pricingReply = `Diet Dekho me 12 alag-alag diet plans hote hain, aur har plan aapki health profile aur goals ke hisab se customize hota hai. Jab hamari team aapko call karegi (${callTime}), to wo aapko acche se guide karenge ki aapke liye kaun sa plan suitable hai, usme aapko kya benefits milenge aur uske prices kya hain. Agar aapko sab kuch pasand aaye, to aap usi samay join bhi kar sakte hain.`;
         } else {
           pricingReply = `Diet Dekho में 12 अलग-अलग डाइट प्लान्स होते हैं, और हर प्लान आपकी हेल्थ प्रोफाइल और गोल्स के हिसाब से कस्टमाइज़ होता है। जब हमारी टीम आपको कॉल करेगी (${callTime}), तो वे आपको अच्छे से गाइड करेंगे कि आपके लिए कौन सा प्लान सूटेबल है, उसमें आपको क्या बेनिफिट्स मिलेंगे और उसके प्राइसेज़ क्या हैं। अगर आपको सब कुछ पसंद आए, तो आप उसी समय ज्वाइन भी कर सकते हैं।`;
@@ -400,39 +408,43 @@ app.post('/webhook', async (req, res) => {
         return;
       }
 
-      // D. For ANY other message from a customer with a booked call (e.g. "ok", "haan", "kab call aayega", "waiting", "hello", etc.):
-      // Reassure them of the booked slot, NEVER restart discovery, and NEVER ask for vitals/details!
-      const callTime = session.leadData.preferred_call_time || 'तय समय';
-      const clientName = session.leadData?.name ? `${session.leadData.name} जी` : 'जी';
-      console.log(`📞 [Call Already Booked Reassurance] User ${senderPhone} sent: "${incomingText}". Reassuring confirmed appointment (${callTime}) without restarting funnel.`);
-
-      const hasDevanagari = /[\u0900-\u097F]/.test(incomingText || '');
-      const hasHinglish = /\b(haan|nahi|nhi|theek|baje|subah|shaam|dopahar|mera|meri|mujhe|hai|hain|kuch|pet|chabi|wazan|vajan|saal|aaj|kal|turant)\b/i.test(normalizedInput);
-      const isHindi = hasDevanagari;
-      const isHinglish = !hasDevanagari && hasHinglish;
-      const isEnglish = !isHindi && !isHinglish;
-
-      let bookedReassuranceReply;
-      const affirmativeKeywords = ['yes', 'haan', 'ha', 'ok', 'okay', 'sure', 'theek hai', 'done', 'yes mam', 'yes sir', 'shukriya', 'thanks', 'thank you', 'bilkul', 'ji'];
-      if (affirmativeKeywords.includes(normalizedInput)) {
-        if (isEnglish) {
-          bookedReassuranceReply = `Great! Your 10-minute consultation call is confirmed for ${callTime}. Our Senior Health Expert will connect with you directly at that time.`;
-        } else if (isHinglish) {
-          bookedReassuranceReply = `Bahut badhiya! Aapki 10-minute consultation call ${callTime} ke liye confirm hai. Hamare Senior Health Expert aapse theek samay par baat karenge.`;
-        } else {
-          bookedReassuranceReply = `बहुत बढ़िया! आपकी 10-मिनट की कंसल्टेशन कॉल ${callTime} के लिए कन्फर्म है। हमारे सीनियर हेल्थ एक्सपर्ट आपसे ठीक समय पर बात करेंगे।`;
-        }
-      } else {
-        if (isEnglish) {
-          const engName = session.leadData?.name ? `${session.leadData.name}` : '';
-          bookedReassuranceReply = `Hi ${engName}! Your 10-minute customized consultation call is scheduled for ${callTime}. Our Senior Health Expert will call you directly at that time. If you wish to reschedule, please let us know your preferred time.`;
-        } else if (isHinglish) {
-          bookedReassuranceReply = `Namaste ${clientName}! Aapki 10-minute customized consultation call ${callTime} ke liye scheduled hai. Hamare Senior Health Expert aapse theek samay par phone par baat karenge. Agar aap time change karna chahte hain, to kripya naya time bata dein.`;
-        } else {
-          bookedReassuranceReply = `नमस्ते ${clientName}! आपकी 10-मिनट की कस्टमाइज़्ड कंसल्टेशन कॉल ${callTime} के लिए शेड्यूल्ड है। हमारे सीनियर हेल्थ एक्सपर्ट आपसे ठीक समय पर सीधे फ़ोन पर बात करेंगे। यदि आप समय बदलना चाहते हैं, तो कृपया नया समय बता दें।`;
-        }
+      // D. Silent Acknowledgment Guard:
+      // Once a call is already booked and confirmed, NEVER spam or repeat the confirmation message on "ok", "ok mam", "pm", "waiting", "no issues", "thanks", etc.!
+      const isSimpleAckOrClosing = /^(ok+|okay|ok\s*mam|ok\s*sir|ok\s*fine.*|fine|waiting.*|i'?m waiting.*|no issues?.*|pm|am|yes|haan|ha|ji|sure|theek hai|done|thanks|thank you|shukriya|bilkul|alright|got it|noted|👍+|👌+)$/i.test(normalizedInput);
+      if (isSimpleAckOrClosing) {
+        console.log(`🤫 [Call Already Booked - Silent Ack] User ${senderPhone} sent acknowledgment "${incomingText}". Suppressing duplicate reply.`);
+        session.history.push({ role: 'user', text: incomingText });
+        session.lastUpdated = new Date();
+        saveSessionsToDisk();
+        return;
       }
 
+      // E. For any other non-trivial message after booking, reply ONCE in their exact language and suppress further repeats
+      if (session.leadData.postBookingReplySent) {
+        console.log(`🤫 [Call Already Booked - Suppress Repeat] Already reassured ${senderPhone}. Staying silent on "${incomingText}".`);
+        session.history.push({ role: 'user', text: incomingText });
+        session.lastUpdated = new Date();
+        saveSessionsToDisk();
+        return;
+      }
+
+      const callTime = session.leadData.preferred_call_time || 'your scheduled time';
+      const lang = session.leadData.language || 'en';
+      console.log(`📞 [Call Already Booked Reassurance] User ${senderPhone} sent: "${incomingText}". Reassuring once (${lang}).`);
+
+      let bookedReassuranceReply;
+      if (lang === 'en') {
+        const engName = session.leadData?.name ? `${session.leadData.name}` : '';
+        bookedReassuranceReply = `Hi ${engName}! Your 10-minute customized consultation call is scheduled for ${callTime}. Our Senior Health Expert will call you directly at that time. If you wish to reschedule, please let us know your preferred time.`;
+      } else if (lang === 'hinglish') {
+        const clientName = session.leadData?.name ? `${session.leadData.name} ji` : 'ji';
+        bookedReassuranceReply = `Namaste ${clientName}! Aapki 10-minute customized consultation call ${callTime} ke liye scheduled hai. Hamare Senior Health Expert aapse theek samay par phone par baat karenge. Agar aap time change karna chahte hain, to kripya naya time bata dein.`;
+      } else {
+        const clientName = session.leadData?.name ? `${session.leadData.name} जी` : 'जी';
+        bookedReassuranceReply = `नमस्ते ${clientName}! आपकी 10-मिनट की कस्टमाइज़्ड कंसल्टेशन कॉल ${callTime} के लिए शेड्यूल्ड है। हमारे सीनियर हेल्थ एक्सपर्ट आपसे ठीक समय पर सीधे फ़ोन पर बात करेंगे। यदि आप समय बदलना चाहते हैं, तो कृपया नया समय बता दें।`;
+      }
+
+      session.leadData.postBookingReplySent = true;
       session.history.push({ role: 'user', text: incomingText });
       session.history.push({ role: 'model', text: bookedReassuranceReply });
       session.lastUpdated = new Date();
@@ -526,8 +538,11 @@ app.post('/webhook', async (req, res) => {
       console.log(`⏰ [Deterministic 10 Baje Match] User ${senderPhone} replied "${incomingText}". Assigned slot: ${resolvedSlot}`);
     }
 
-    // Deterministic Rejection / Unqualified Guard ("mehnga hai", "paid nahi chahiye", "free chahiye", "not interested", etc.)
-    const isRejectionOrUnqualified = /\b(mehnga|mehenga|expensive|budget nahi|budget issue|free chahiye|free me|free plan|paid nahi|nhi chahiye|nahi chahiye|not interested|nahi lena|nhi lena|paise nahi|afford nahi|no budget|fees nahi|charges nahi)\b/i.test(normalizedInput);
+    // Deterministic Rejection / Unqualified Guard ("mehnga hai", "paid nahi chahiye", "free chahiye", "no budget", "not interested", etc.)
+    const isBudgetObjection = /\b(mehnga|mehenga|expensive|budget nahi|budget issue|free chahiye|free me|free plan|paid nahi|paise nahi|afford nahi|no budget|fees nahi|charges nahi)\b/i.test(normalizedInput);
+    const isHardRejection = /\b(nhi chahiye|nahi chahiye|not interested|nahi lena|nhi lena)\b/i.test(normalizedInput);
+    const isRejectionOrUnqualified = isBudgetObjection || isHardRejection;
+
     if (isRejectionOrUnqualified) {
       session.leadData = session.leadData || {};
       session.leadData.lead_stage = 'not_interested';
@@ -538,6 +553,43 @@ app.post('/webhook', async (req, res) => {
       session.followupDueAt = null;
       cancelFollowup(senderPhone, session, saveSessionsToDisk);
       console.log(`🛑 [Deterministic Rejection Match] User ${senderPhone} signaled rejection: "${incomingText}". Set stage to not_interested and permanently killed follow-up.`);
+
+      // Language detection for reply
+      const hasDevanagari = /[\u0900-\u097F]/.test(incomingText || '');
+      const hasHinglish = /\b(haan|nahi|nhi|theek|mehnga|mehenga|paise|chahiye|lena|mujhe|hai|hain|kuch|aaj|kal|koi)\b/i.test(normalizedInput);
+      const isHindi = hasDevanagari;
+      const isHinglish = !hasDevanagari && hasHinglish;
+      const isEnglish = !isHindi && !isHinglish;
+
+      let closeReply;
+      if (isBudgetObjection && !isHardRejection) {
+        if (isEnglish) {
+          closeReply = `No problem at all, I completely understand! Our 10-minute health assessment call is completely free with zero obligation to join. If you would like free basic guidance on your routine, feel free to let us know—otherwise, you can follow our Instagram @dietdekho for free daily home-cooked diet tips and recipes. Have a wonderful day!`;
+        } else if (isHinglish) {
+          closeReply = `Koi baat nahi ji, main aapki baat bilkul samajhti hoon. Waise hamari 10-minute ki health assessment call bilkul free hai—isme join karne ka koi pressure nahi hota. Agar aap chahein to free guidance ke liye call le sakte hain, warna aap hamare Instagram @dietdekho par daily free home diet tips aur recipes follow kar sakte hain. Have a great day!`;
+        } else {
+          closeReply = `कोई बात नहीं जी, मैं आपकी बात बिल्कुल समझती हूँ। वैसे हमारी 10-मिनट की हेल्थ असेसमेंट कॉल पूरी तरह निःशुल्क (Free) है—इसमें प्लान जॉइन करने की कोई ज़बरदस्ती नहीं होती। अगर आप चाहें तो फ्री गाइडेंस के लिए कॉल पर बात कर सकते हैं, वरना आप हमारे Instagram @dietdekho पर रोज़ाना फ्री होम डाइट टिप्स और रेसिपीज फॉलो कर सकते हैं। आपका दिन शुभ रहे!`;
+        }
+      } else {
+        if (isEnglish) {
+          closeReply = `No problem at all! You can follow our Instagram handle @dietdekho for daily healthy home recipes and wellness tips. Have a wonderful day!`;
+        } else {
+          closeReply = `बिल्कुल, कोई बात नहीं जी! आप हमारे Instagram handle @dietdekho पर फ्री डाइट टिप्स और घर के खाने की हेल्दी रेसिपीज फॉलो कर सकते हैं। आपका दिन शुभ रहे।`;
+        }
+      }
+
+      const cleanCloseReply = stripEmojis(closeReply);
+      session.history.push({ role: 'user', text: incomingText });
+      session.history.push({ role: 'model', text: cleanCloseReply });
+      session.lastUpdated = new Date();
+
+      await sendWhatsAppMessage(senderPhone, cleanCloseReply);
+      await pushLeadToNeoDove(session.leadData, senderPhone, Boolean(session.leadData.alreadyCreatedInCrm));
+      if (!session.leadData.alreadyCreatedInCrm) {
+        session.leadData.alreadyCreatedInCrm = true;
+      }
+      saveSessionsToDisk();
+      return;
     }
 
     // Deterministic Payment Intent Guard:
