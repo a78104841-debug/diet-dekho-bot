@@ -291,6 +291,16 @@ app.post('/webhook', async (req, res) => {
       return;
     }
 
+    // WhatsApp Business Automated Away / Auto-Reply Guard:
+    // Prevents auto-responders like "Thank you for your message. We're unavailable right now..." from triggering "right now" call booking or NeoDove CRM push!
+    const isWhatsAppAutoReply = /thank you for (your message|contacting)|we['’]?re unavailable|currently unavailable|away right now|not available right now|will respond as soon as possible|get back to you (as soon as possible|soon)|out of office|auto[- ]?reply|automated message|unable to take your/i.test(normalizedInput);
+    if (isWhatsAppAutoReply) {
+      console.log(`🤖 [Auto-Reply Ignored] User ${senderPhone} sent automated WhatsApp away message: "${incomingText}". Suppressing reply and skipping CRM booking.`);
+      session.followupPending = false;
+      saveSessionsToDisk();
+      return;
+    }
+
     // Call Booked Guard: Once call is booked, any affirmative reply ("Yes", "Ok", "Haan", etc.) confirms appointment and NEVER restarts funnel
     const isCallAlreadyBooked = Boolean(
       (session.leadData?.preferred_call_time && String(session.leadData.preferred_call_time).trim() !== '') ||
@@ -511,8 +521,16 @@ app.post('/webhook', async (req, res) => {
     }
 
     // Deterministic Immediate Call Intent Guard ("Abhi", "Right now", "Abhi kar sakte hain", "Call me now"):
-    const isImmediateCallRequest = /\babhi\b|right now|call now|turant|call me now|abhi kar/i.test(normalizedInput);
-    if (isImmediateCallRequest) {
+    // Never trigger on negated phrases ("unavailable right now", "not right now", "abhi nahi", "busy right now")
+    // AND only book when they explicitly ask for a call now OR when a slot prompt is already pending!
+    const isNegatedNow = /(unavailable|not available|not|busy|nahi|nhi|baad)\s*(right now|abhi|now)/i.test(normalizedInput) ||
+                         /(right now|abhi)\s*(nahi|nhi|busy|unavailable)/i.test(normalizedInput);
+    const lastBotMsgForImmediate = [...session.history].reverse().find(m => m.role === 'model')?.text || '';
+    const isWaitingForSlotChoice = /समय सही रहेगा|slot|call.*time|time.*call|time window|कॉल सेट कर सकते हैं|समय चुनें/i.test(lastBotMsgForImmediate);
+    const isExplicitCallNow = /\b(call now|call me now|abhi call|call right now|turant call)\b/i.test(normalizedInput);
+    const isSlotImmediateReply = isWaitingForSlotChoice && /\b(abhi|right now|turant|abhi kar)\b/i.test(normalizedInput);
+
+    if (!isNegatedNow && (isExplicitCallNow || isSlotImmediateReply)) {
       session.leadData.preferred_call_time = 'Immediately (अगले 5-10 मिनट में)';
       session.leadData.lead_stage = 'appointment_booked';
       session.leadData.lead_temperature = 'hot';
