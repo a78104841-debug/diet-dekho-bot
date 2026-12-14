@@ -25,13 +25,13 @@ async function pushLeadToNeoDove(leadData = {}, phone, isUpdate = false) {
 
   const isFresh = !isUpdate && !leadData.is_qualified && !leadData.preferred_call_time;
 
-  // Name Resolution Order:
-  // 1. Confirmed name given by user in chat (leadData.name)
-  // 2. Finbite senderName (leadData.finbiteName)
-  // 3. Fallback: "Lead <last 4 digits>" (never generic "WhatsApp Fresh Lead")
-  let displayName = leadData.name;
+  // Name Resolution Order (NEVER use WhatsApp senderName):
+  // 1. Uploaded CSV / Finbite Lead Name (leadData.csvName)
+  // 2. Confirmed name given by user in chat (leadData.name)
+  // 3. Fallback: "Lead <last 4 digits>"
+  let displayName = leadData.csvName || leadData.name;
   if (!displayName || displayName === 'WhatsApp Fresh Lead' || displayName === 'WhatsApp Lead') {
-    displayName = leadData.finbiteName || `Lead ${String(mobileNum).slice(-4)}`;
+    displayName = `Lead ${String(mobileNum).slice(-4)}`;
   }
 
   // Value preparation matching NeoDove exact CRM custom field types

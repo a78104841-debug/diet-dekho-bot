@@ -7,10 +7,10 @@ const { generateGeminiReply } = require('./gemini');
 const { sendWhatsAppMessage } = require('./whatsapp');
 const { pushLeadToNeoDove } = require('./neodove');
 const { scheduleFollowup, cancelFollowup, checkAndExecuteDueFollowups } = require('./followup');
-const { getISTTimeInfo, cleanHumanName, stripEmojis, getSuggestedCallSlots, extractVitalsDeterministically, handleDeterministicFallback, detectCustomerLanguage } = require('./utils');
+const { getISTTimeInfo, cleanHumanName, stripEmojis, getSuggestedCallSlots, extractVitalsDeterministically, handleDeterministicFallback, detectCustomerLanguage, normalizePhone10, parseCsvContacts } = require('./utils');
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
 // Serve optimized transformation photos
 app.use('/media', express.static(path.join(__dirname, 'public/media')));
 
@@ -57,6 +57,153 @@ function saveSessionsToDisk() {
 
 loadSessionsFromDisk();
 
+// File-backed Uploaded Contacts (Finbite CSV Import) persistence
+const CONTACTS_FILE = path.join(DATA_DIR, 'contacts.json');
+const uploadedContacts = new Map();
+
+function loadContactsFromDisk() {
+  try {
+    if (fs.existsSync(CONTACTS_FILE)) {
+      const data = JSON.parse(fs.readFileSync(CONTACTS_FILE, 'utf8'));
+      for (const [phone10, name] of Object.entries(data)) {
+        uploadedContacts.set(phone10, name);
+      }
+      console.log(`[Contacts] Loaded ${uploadedContacts.size} CSV contacts from disk.`);
+    }
+  } catch (err) {
+    console.error('[Contacts] Error loading contacts:', err.message);
+  }
+}
+
+function saveContactsToDisk() {
+  try {
+    const obj = {};
+    for (const [phone10, name] of uploadedContacts.entries()) {
+      obj[phone10] = name;
+    }
+    fs.writeFileSync(CONTACTS_FILE, JSON.stringify(obj), 'utf8');
+  } catch (err) {
+    console.error('[Contacts] Error saving contacts:', err.message);
+  }
+}
+
+loadContactsFromDisk();
+
+// Simple HTML Page for Uploading Finbite CSV Contacts
+app.get('/upload-contacts', (req, res) => {
+  res.status(200).send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Diet Dekho - Upload Finbite CSV Contacts</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f6f8fa; color: #1f2328; margin: 0; padding: 32px 16px; }
+    .card { max-width: 560px; margin: 0 auto; background: #fff; border: 1px solid #d0d7de; border-radius: 12px; padding: 28px; box-shadow: 0 4px 16px rgba(0,0,0,0.06); }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    p { font-size: 14px; color: #57606a; margin: 0 0 20px; line-height: 1.5; }
+    .stat { background: #ddf4ff; border: 1px solid #54aeff; color: #0969da; padding: 10px 14px; border-radius: 8px; font-size: 14px; font-weight: 600; margin-bottom: 20px; }
+    input[type="file"] { display: block; width: 100%; padding: 12px; border: 2px dashed #afb8c1; border-radius: 8px; background: #f6f8fa; cursor: pointer; box-sizing: border-box; margin-bottom: 14px; }
+    label { font-size: 13px; color: #57606a; display: flex; align-items: center; gap: 8px; margin-bottom: 16px; }
+    button { background: #1f883d; color: #fff; border: none; padding: 12px 18px; border-radius: 8px; font-size: 14px; font-weight: 600; cursor: pointer; width: 100%; }
+    button:hover { background: #1a7f37; }
+    .msg { margin-top: 16px; padding: 12px; border-radius: 8px; font-size: 14px; display: none; }
+    .ok { background: #dafbe1; border: 1px solid #4ac26b; color: #116329; }
+    .err { background: #ffebe9; border: 1px solid #ff8182; color: #cf222e; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Upload Finbite CSV Contacts</h1>
+    <p>Upload the exact same CSV file you import into Finbite (containing <strong>Lead Name</strong> / <strong>Name</strong> and <strong>Phone / Mobile / Number</strong> columns). The bot and NeoDove CRM will strictly use these uploaded names instead of WhatsApp senderName.</p>
+    <div class="stat">Currently Stored Contacts: <span id="count">${uploadedContacts.size}</span></div>
+    <input type="file" id="csvFile" accept=".csv,text/csv" />
+    <label><input type="checkbox" id="replaceMode" /> Replace all existing contacts (leave unchecked to merge/update)</label>
+    <button onclick="uploadCsv()">Upload & Sync Contacts</button>
+    <div id="statusMsg" class="msg"></div>
+  </div>
+  <script>
+    async function uploadCsv() {
+      const fileInput = document.getElementById('csvFile');
+      const msg = document.getElementById('statusMsg');
+      if (!fileInput.files || !fileInput.files[0]) {
+        msg.className = 'msg err'; msg.style.display = 'block'; msg.textContent = 'Please select a CSV file first.';
+        return;
+      }
+      const csvText = await fileInput.files[0].text();
+      const replaceExisting = document.getElementById('replaceMode').checked;
+      msg.className = 'msg ok'; msg.style.display = 'block'; msg.textContent = 'Uploading...';
+      try {
+        const res = await fetch('/api/contacts/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ csvText, replaceExisting })
+        });
+        const data = await res.json();
+        if (data.status === 'ok') {
+          document.getElementById('count').textContent = data.totalStored;
+          msg.className = 'msg ok';
+          msg.textContent = 'Success! Imported ' + data.importedCount + ' contacts (Name col: ' + (data.detectedNameCol || 'N/A') + ', Phone col: ' + (data.detectedPhoneCol || 'N/A') + '). Total stored: ' + data.totalStored;
+        } else {
+          msg.className = 'msg err';
+          msg.textContent = 'Error: ' + (data.error || 'Upload failed');
+        }
+      } catch (e) {
+        msg.className = 'msg err';
+        msg.textContent = 'Network error: ' + e.message;
+      }
+    }
+  </script>
+</body>
+</html>`);
+});
+
+app.post('/api/contacts/upload', (req, res) => {
+  try {
+    const { csvText, replaceExisting } = req.body || {};
+    if (!csvText || typeof csvText !== 'string') {
+      return res.status(400).json({ status: 'error', error: 'csvText is required' });
+    }
+    const parsed = parseCsvContacts(csvText);
+    if (replaceExisting) {
+      uploadedContacts.clear();
+    }
+    for (const c of parsed.contacts) {
+      uploadedContacts.set(c.phone10, c.name);
+      // Also update active session in memory if already chatting
+      for (const [sessPhone, sess] of sessions.entries()) {
+        if (normalizePhone10(sessPhone) === c.phone10) {
+          sess.leadData = sess.leadData || {};
+          sess.leadData.csvName = c.name;
+          sess.leadData.name = c.name;
+          sess.leadData.confirmedNameInChat = true;
+        }
+      }
+    }
+    saveContactsToDisk();
+    saveSessionsToDisk();
+    console.log(`[Contacts Upload] Imported ${parsed.contacts.length} contacts (Total: ${uploadedContacts.size})`);
+    res.json({
+      status: 'ok',
+      importedCount: parsed.contacts.length,
+      skippedRows: parsed.skippedRows,
+      totalStored: uploadedContacts.size,
+      detectedNameCol: parsed.detectedNameCol,
+      detectedPhoneCol: parsed.detectedPhoneCol
+    });
+  } catch (err) {
+    res.status(500).json({ status: 'error', error: err.message });
+  }
+});
+
+app.get('/api/contacts', (req, res) => {
+  const lookup = req.query.phone ? normalizePhone10(req.query.phone) : null;
+  if (lookup) {
+    return res.json({ phone10: lookup, name: uploadedContacts.get(lookup) || null });
+  }
+  res.json({ totalContacts: uploadedContacts.size });
+});
+
 // In-memory debug logs
 const debugLogs = [];
 function addDebugLog(msg, data = null) {
@@ -81,7 +228,7 @@ app.get('/api/leads', (req, res) => {
     const lastMsg = sess.history && sess.history.length > 0 ? sess.history[sess.history.length - 1] : null;
     allLeads.push({
       phone,
-      name: sess.leadData?.name || sess.leadData?.finbiteName || 'Unknown',
+      name: sess.leadData?.csvName || sess.leadData?.name || 'Unknown',
       stage: sess.leadData?.lead_stage || (sess.leadData?.preferred_call_time ? 'appointment_booked' : (sess.history.length > 2 ? 'discovery' : 'fresh_lead')),
       goal: sess.leadData?.goal || 'Weight Loss',
       age: sess.leadData?.age || null,
@@ -179,6 +326,35 @@ app.post('/webhook', async (req, res) => {
     const body = req.body;
     addDebugLog('Incoming Webhook', body);
 
+    // Handle Finbite Contact Sync Webhooks (contact_created / contact_updated / lead_created)
+    const eventType = String(body.event || body.type || '').toLowerCase();
+    if (['contact_created', 'contact_updated', 'lead_created'].includes(eventType)) {
+      const cData = body.data?.contact || body.data || body;
+      const rawPhone = cData.phone || cData.phoneNumber || cData.mobile || cData.whatsappNumber || cData.senderPhoneNumber || cData.number || '';
+      const combinedName = cData.firstName && cData.lastName ? `${cData.firstName} ${cData.lastName}` : null;
+      const rawName = cData.name || cData.fullName || cData.leadName || cData['Lead Name'] || combinedName || cData.firstName || '';
+
+      const phone10 = normalizePhone10(rawPhone);
+      const cleanCsvName = String(rawName).replace(/\s+/g, ' ').trim();
+
+      if (phone10.length === 10 && cleanCsvName && cleanCsvName.toLowerCase() !== 'unknown') {
+        uploadedContacts.set(phone10, cleanCsvName);
+        saveContactsToDisk();
+
+        for (const [sessPhone, sess] of sessions.entries()) {
+          if (normalizePhone10(sessPhone) === phone10) {
+            sess.leadData = sess.leadData || {};
+            sess.leadData.csvName = cleanCsvName;
+            sess.leadData.name = cleanCsvName;
+            sess.leadData.confirmedNameInChat = true;
+          }
+        }
+        saveSessionsToDisk();
+        console.log(`📇 [Finbite Contact Sync] (${eventType}) Saved "${cleanCsvName}" for ${phone10}`);
+      }
+      return;
+    }
+
     let senderPhone = null;
     let senderName = null;
     let incomingText = null;
@@ -254,22 +430,23 @@ app.post('/webhook', async (req, res) => {
       session.leadData.language = detectedLang;
     }
 
-    // Capture and clean Finbite sender name (filter weird/business/emoji handles)
-    if (senderName && typeof senderName === 'string' && senderName.trim().length > 0 && senderName.trim().toLowerCase() !== 'unknown') {
+    // Name Resolution Priority:
+    // 1. Uploaded Finbite CSV Contact Name (HIGHEST PRIORITY - overrides WhatsApp senderName)
+    // 2. Confirmed name given by customer in chat
+    // 3. NEVER use WhatsApp senderName in NeoDove CRM or bot replies
+    const phone10 = normalizePhone10(senderPhone);
+    const csvUploadedName = uploadedContacts.get(phone10);
+
+    if (csvUploadedName) {
+      session.leadData.csvName = csvUploadedName;
+      session.leadData.name = csvUploadedName;
+      session.leadData.confirmedNameInChat = true;
+      console.log(`📋 [CSV Name Matched] Using uploaded Finbite CSV name "${csvUploadedName}" for ${senderPhone}`);
+    } else if (senderName && typeof senderName === 'string' && senderName.trim().length > 0) {
+      // Keep raw senderName only for internal debug logging, NEVER send to NeoDove or greet with it
       session.leadData.finbiteRawName = senderName.trim();
-      const validHumanName = cleanHumanName(senderName);
-      if (validHumanName) {
-        session.leadData.finbiteName = validHumanName;
-        // If customer has not confirmed a different name in chat, use valid human name
-        if (!session.leadData.confirmedNameInChat && (!session.leadData.name || session.leadData.name.startsWith('Customer') || session.leadData.name.startsWith('Lead') || session.leadData.name.startsWith('WhatsApp'))) {
-          session.leadData.name = validHumanName;
-        }
-      } else {
-        console.log(`🧹 [Name Filtered] Ignored weird/commercial profile name "${senderName}" for ${senderPhone}`);
-        // If name is not confirmed in chat and was set to an invalid handle, clear it
-        if (!session.leadData.confirmedNameInChat) {
-          session.leadData.name = null;
-        }
+      if (!session.leadData.confirmedNameInChat) {
+        session.leadData.name = null;
       }
     }
 
@@ -490,11 +667,11 @@ app.post('/webhook', async (req, res) => {
 
       await sendWhatsAppMessage(senderPhone, fastReply);
 
-      // Register Fresh Lead in NeoDove immediately with clean name or fallback
+      // Register Fresh Lead in NeoDove immediately with CSV name or fallback (NEVER senderName)
       if (!session.leadData.alreadyCreatedInCrm) {
         await pushLeadToNeoDove({
           ...session.leadData,
-          name: session.leadData.name || session.leadData.finbiteName || 'Fresh Lead',
+          name: session.leadData.csvName || session.leadData.name || null,
           lead_stage: 'fresh_lead',
           lead_temperature: 'warm',
           is_qualified: false,
@@ -788,10 +965,10 @@ app.post('/webhook', async (req, res) => {
 
     // 1. Fresh Lead Registration: Register on NeoDove on very first inbound contact
     if (!session.leadData.alreadyCreatedInCrm) {
-      console.log(`📥 [NEODOVE FRESH LEAD] Creating initial lead for ${senderPhone} (Name: ${session.leadData.name || session.leadData.finbiteName || 'Fresh Lead'})...`);
+      console.log(`📥 [NEODOVE FRESH LEAD] Creating initial lead for ${senderPhone} (Name: ${session.leadData.csvName || session.leadData.name || 'Lead'})...`);
       const freshLeadPayload = {
         ...session.leadData,
-        name: session.leadData.name || session.leadData.finbiteName,
+        name: session.leadData.csvName || session.leadData.name || null,
         lead_stage: 'fresh_lead',
         lead_temperature: 'warm',
         is_qualified: false,

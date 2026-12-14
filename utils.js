@@ -496,6 +496,118 @@ function detectCustomerLanguage(text = '') {
   return 'en';
 }
 
+/**
+ * Normalizes any Indian phone number to its 10-digit mobile string.
+ * @param {string|number} phone
+ * @returns {string}
+ */
+function normalizePhone10(phone = '') {
+  const digits = String(phone).replace(/[^0-9]/g, '');
+  if (digits.length >= 10) {
+    return digits.slice(-10);
+  }
+  return digits;
+}
+
+/**
+ * Parses a single CSV line respecting quoted fields.
+ * @param {string} line
+ * @returns {string[]}
+ */
+function parseCsvLine(line = '') {
+  const cells = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      cells.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+/**
+ * Parses CSV text (e.g. Finbite Lead Import CSV) and extracts { phone10, name }.
+ * Auto-detects Name column ("Lead Name", "Name", "Full Name", etc.) and Phone column ("Phone", "Mobile", "Number", etc.).
+ * @param {string} csvText
+ * @returns {{ contacts: Array<{phone10: string, name: string}>, totalRows: number, skippedRows: number, detectedNameCol: string, detectedPhoneCol: string }}
+ */
+function parseCsvContacts(csvText = '') {
+  const lines = String(csvText)
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean);
+
+  if (lines.length < 2) {
+    return { contacts: [], totalRows: 0, skippedRows: 0, detectedNameCol: null, detectedPhoneCol: null };
+  }
+
+  const headers = parseCsvLine(lines[0]);
+  const lowerHeaders = headers.map(h => h.toLowerCase().trim());
+
+  let nameIdx = lowerHeaders.findIndex(h =>
+    ['lead name', 'name', 'full name', 'customer name', 'client name', 'first name', 'lead_name'].includes(h)
+  );
+  if (nameIdx === -1) {
+    nameIdx = lowerHeaders.findIndex(h => h.includes('name'));
+  }
+
+  let phoneIdx = lowerHeaders.findIndex(h =>
+    ['phone', 'mobile', 'number', 'phone number', 'mobile number', 'whatsapp', 'contact', 'contact number', 'mob', 'tel'].includes(h)
+  );
+  if (phoneIdx === -1) {
+    phoneIdx = lowerHeaders.findIndex(h => /(phone|mobile|number|whatsapp|mob|contact|tel)/i.test(h));
+  }
+
+  // Fallback: auto-detect phone column from first data row if header wasn't obvious
+  if (phoneIdx === -1 && lines.length > 1) {
+    const sampleCells = parseCsvLine(lines[1]);
+    phoneIdx = sampleCells.findIndex(cell => {
+      const d = cell.replace(/[^0-9]/g, '');
+      return d.length >= 10 && d.length <= 13;
+    });
+  }
+
+  const contacts = [];
+  let skippedRows = 0;
+
+  for (let i = 1; i < lines.length; i++) {
+    const cells = parseCsvLine(lines[i]);
+    const rawPhone = phoneIdx >= 0 ? (cells[phoneIdx] || '') : '';
+    const rawName = nameIdx >= 0 ? (cells[nameIdx] || '') : '';
+
+    const phone10 = normalizePhone10(rawPhone);
+    const cleanName = rawName.replace(/\s+/g, ' ').trim();
+
+    if (phone10.length === 10 && cleanName.length > 0) {
+      contacts.push({ phone10, name: cleanName });
+    } else {
+      skippedRows++;
+    }
+  }
+
+  return {
+    contacts,
+    totalRows: lines.length - 1,
+    skippedRows,
+    detectedNameCol: nameIdx >= 0 ? headers[nameIdx] : null,
+    detectedPhoneCol: phoneIdx >= 0 ? headers[phoneIdx] : null
+  };
+}
+
 module.exports = {
   getISTTimeInfo,
   cleanHumanName,
@@ -503,6 +615,8 @@ module.exports = {
   getSuggestedCallSlots,
   extractVitalsDeterministically,
   handleDeterministicFallback,
-  detectCustomerLanguage
+  detectCustomerLanguage,
+  normalizePhone10,
+  parseCsvContacts
 };
 
