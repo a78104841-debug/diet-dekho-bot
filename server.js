@@ -7,10 +7,10 @@ const { generateGeminiReply } = require('./gemini');
 const { sendWhatsAppMessage } = require('./whatsapp');
 const { pushLeadToNeoDove } = require('./neodove');
 const { scheduleFollowup, cancelFollowup, checkAndExecuteDueFollowups } = require('./followup');
-const { getISTTimeInfo, cleanHumanName, stripEmojis, getSuggestedCallSlots, extractVitalsDeterministically, handleDeterministicFallback, detectCustomerLanguage, normalizePhone10, parseCsvContacts } = require('./utils');
+const { getISTTimeInfo, cleanHumanName, stripEmojis, getSuggestedCallSlots, extractVitalsDeterministically, handleDeterministicFallback, detectCustomerLanguage, normalizePhone10, parseCsvContacts, convertGoogleUrlToCsv } = require('./utils');
 
 const app = express();
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '50mb' }));
 // Serve optimized transformation photos
 app.use('/media', express.static(path.join(__dirname, 'public/media')));
 
@@ -89,24 +89,101 @@ function saveContactsToDisk() {
 
 loadContactsFromDisk();
 
-// Simple HTML Page for Uploading Finbite CSV Contacts
-app.get('/upload-contacts', (req, res) => {
+// Admin Authentication Middleware (Protects /upload-contacts, /api/contacts/*, /api/leads, /debug)
+// Set ADMIN_PASSWORD in Render Environment Variables! Fallback is WEBHOOK_VERIFY_TOKEN.
+function requireAdminAuth(req, res, next) {
+  const secret = process.env.ADMIN_PASSWORD || process.env.WEBHOOK_VERIFY_TOKEN || 'dietdekho_secure_token_123';
+
+  // 1. Check x-admin-password header or ?key= query param
+  const headerKey = req.headers['x-admin-password'] || req.query.key;
+  if (headerKey && headerKey === secret) {
+    return next();
+  }
+
+  // 2. Check HTTP Basic Auth (Username can be anything e.g. "admin", Password must match secret)
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Basic ')) {
+    try {
+      const decoded = Buffer.from(authHeader.slice(6), 'base64').toString('utf8');
+      const colonIdx = decoded.indexOf(':');
+      const pass = colonIdx !== -1 ? decoded.slice(colonIdx + 1) : decoded;
+      if (pass === secret) {
+        return next();
+      }
+    } catch (e) {}
+  }
+
+  res.setHeader('WWW-Authenticate', 'Basic realm="Diet Dekho Admin (Enter Admin Password)"');
+  return res.status(401).json({ status: 'unauthorized', error: 'Password required to access this page.' });
+}
+
+// Helper: Download and import CSV from a Google Sheet / Google Drive / CSV URL
+async function syncContactsFromGoogleUrl(rawUrl, replaceExisting = false) {
+  const csvUrl = convertGoogleUrlToCsv(rawUrl);
+  console.log(`[Contacts Google Sync] Fetching CSV from ${csvUrl}...`);
+  const response = await axios.get(csvUrl, {
+    timeout: 30000,
+    maxContentLength: 50 * 1024 * 1024,
+    maxBodyLength: 50 * 1024 * 1024,
+    responseType: 'text',
+    headers: { 'User-Agent': 'Mozilla/5.0' }
+  });
+  const csvText = typeof response.data === 'string' ? response.data : String(response.data || '');
+  if (!csvText || csvText.trim().startsWith('<!DOCTYPE html') || csvText.trim().startsWith('<html')) {
+    throw new Error('Google link returned an HTML login page instead of CSV. Please set Google Sheet sharing to "Anyone with the link can view" or use "File -> Share -> Publish to web -> CSV".');
+  }
+  const parsed = parseCsvContacts(csvText);
+  if (replaceExisting) {
+    uploadedContacts.clear();
+  }
+  for (const c of parsed.contacts) {
+    uploadedContacts.set(c.phone10, c.name);
+    for (const [sessPhone, sess] of sessions.entries()) {
+      if (normalizePhone10(sessPhone) === c.phone10) {
+        sess.leadData = sess.leadData || {};
+        sess.leadData.csvName = c.name;
+        sess.leadData.name = c.name;
+        sess.leadData.confirmedNameInChat = true;
+      }
+    }
+  }
+  saveContactsToDisk();
+  saveSessionsToDisk();
+  console.log(`✅ [Contacts Google Sync] Imported ${parsed.contacts.length} contacts (Total: ${uploadedContacts.size})`);
+  return parsed;
+}
+
+// Auto-sync on startup if GOOGLE_SHEET_CSV_URL is configured in Render Environment Variables
+if (process.env.GOOGLE_SHEET_CSV_URL) {
+  setTimeout(() => {
+    syncContactsFromGoogleUrl(process.env.GOOGLE_SHEET_CSV_URL, false).catch(err => {
+      console.error('[Contacts Startup Sync Error]:', err.message);
+    });
+  }, 3000);
+}
+
+// Password-Protected HTML Page for Syncing Google Sheet / CSV Contacts
+app.get('/upload-contacts', requireAdminAuth, (req, res) => {
   res.status(200).send(`<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Diet Dekho - Upload Finbite CSV Contacts</title>
+  <title>Diet Dekho - Protected Contact Sync</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f6f8fa; color: #1f2328; margin: 0; padding: 32px 16px; }
-    .card { max-width: 560px; margin: 0 auto; background: #fff; border: 1px solid #d0d7de; border-radius: 12px; padding: 28px; box-shadow: 0 4px 16px rgba(0,0,0,0.06); }
+    .card { max-width: 580px; margin: 0 auto; background: #fff; border: 1px solid #d0d7de; border-radius: 12px; padding: 28px; box-shadow: 0 4px 16px rgba(0,0,0,0.06); }
     h1 { font-size: 20px; margin: 0 0 8px; }
-    p { font-size: 14px; color: #57606a; margin: 0 0 20px; line-height: 1.5; }
-    .stat { background: #ddf4ff; border: 1px solid #54aeff; color: #0969da; padding: 10px 14px; border-radius: 8px; font-size: 14px; font-weight: 600; margin-bottom: 20px; }
-    input[type="file"] { display: block; width: 100%; padding: 12px; border: 2px dashed #afb8c1; border-radius: 8px; background: #f6f8fa; cursor: pointer; box-sizing: border-box; margin-bottom: 14px; }
-    label { font-size: 13px; color: #57606a; display: flex; align-items: center; gap: 8px; margin-bottom: 16px; }
-    button { background: #1f883d; color: #fff; border: none; padding: 12px 18px; border-radius: 8px; font-size: 14px; font-weight: 600; cursor: pointer; width: 100%; }
+    h2 { font-size: 15px; margin: 22px 0 8px; color: #1f2328; }
+    p { font-size: 14px; color: #57606a; margin: 0 0 16px; line-height: 1.5; }
+    .stat { background: #ddf4ff; border: 1px solid #54aeff; color: #0969da; padding: 10px 14px; border-radius: 8px; font-size: 14px; font-weight: 600; margin-bottom: 18px; }
+    input[type="text"], input[type="file"] { display: block; width: 100%; padding: 11px 12px; border: 1px solid #afb8c1; border-radius: 8px; background: #f6f8fa; box-sizing: border-box; margin-bottom: 12px; font-size: 14px; }
+    label { font-size: 13px; color: #57606a; display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
+    button { background: #1f883d; color: #fff; border: none; padding: 11px 16px; border-radius: 8px; font-size: 14px; font-weight: 600; cursor: pointer; width: 100%; }
     button:hover { background: #1a7f37; }
+    button.secondary { background: #0969da; }
+    button.secondary:hover { background: #0550ae; }
+    hr { border: none; border-top: 1px solid #d8dee4; margin: 22px 0; }
     .msg { margin-top: 16px; padding: 12px; border-radius: 8px; font-size: 14px; display: none; }
     .ok { background: #dafbe1; border: 1px solid #4ac26b; color: #116329; }
     .err { background: #ffebe9; border: 1px solid #ff8182; color: #cf222e; }
@@ -114,15 +191,55 @@ app.get('/upload-contacts', (req, res) => {
 </head>
 <body>
   <div class="card">
-    <h1>Upload Finbite CSV Contacts</h1>
-    <p>Upload the exact same CSV file you import into Finbite (containing <strong>Lead Name</strong> / <strong>Name</strong> and <strong>Phone / Mobile / Number</strong> columns). The bot and NeoDove CRM will strictly use these uploaded names instead of WhatsApp senderName.</p>
+    <h1>Diet Dekho - Protected Contact Sync</h1>
+    <p>This page is password-protected. Sync your <strong>Lead Name</strong> and <strong>Phone</strong> list from Google Sheets (recommended for large files) or upload a CSV file.</p>
     <div class="stat">Currently Stored Contacts: <span id="count">${uploadedContacts.size}</span></div>
+
+    <h2>Option 1: Sync via Google Sheet / Drive Link (Best for Large Files)</h2>
+    <input type="text" id="googleUrl" placeholder="Paste Google Sheet URL (e.g. https://docs.google.com/spreadsheets/d/...)" />
+    <label><input type="checkbox" id="replaceGoogle" /> Replace all existing contacts</label>
+    <button class="secondary" onclick="syncGoogle()">Sync from Google Link</button>
+
+    <hr />
+
+    <h2>Option 2: Upload Local CSV File</h2>
     <input type="file" id="csvFile" accept=".csv,text/csv" />
-    <label><input type="checkbox" id="replaceMode" /> Replace all existing contacts (leave unchecked to merge/update)</label>
-    <button onclick="uploadCsv()">Upload & Sync Contacts</button>
+    <label><input type="checkbox" id="replaceMode" /> Replace all existing contacts</label>
+    <button onclick="uploadCsv()">Upload & Sync CSV</button>
+
     <div id="statusMsg" class="msg"></div>
   </div>
   <script>
+    async function syncGoogle() {
+      const url = document.getElementById('googleUrl').value.trim();
+      const msg = document.getElementById('statusMsg');
+      if (!url) {
+        msg.className = 'msg err'; msg.style.display = 'block'; msg.textContent = 'Please paste a Google Sheet or Google Drive link first.';
+        return;
+      }
+      const replaceExisting = document.getElementById('replaceGoogle').checked;
+      msg.className = 'msg ok'; msg.style.display = 'block'; msg.textContent = 'Syncing large file from Google... Please wait.';
+      try {
+        const res = await fetch('/api/contacts/sync-google', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url, replaceExisting })
+        });
+        const data = await res.json();
+        if (data.status === 'ok') {
+          document.getElementById('count').textContent = data.totalStored;
+          msg.className = 'msg ok';
+          msg.textContent = 'Success! Synced ' + data.importedCount + ' contacts (Name col: ' + (data.detectedNameCol || 'N/A') + ', Phone col: ' + (data.detectedPhoneCol || 'N/A') + '). Total stored: ' + data.totalStored;
+        } else {
+          msg.className = 'msg err';
+          msg.textContent = 'Error: ' + (data.error || 'Sync failed');
+        }
+      } catch (e) {
+        msg.className = 'msg err';
+        msg.textContent = 'Network error: ' + e.message;
+      }
+    }
+
     async function uploadCsv() {
       const fileInput = document.getElementById('csvFile');
       const msg = document.getElementById('statusMsg');
@@ -158,7 +275,27 @@ app.get('/upload-contacts', (req, res) => {
 </html>`);
 });
 
-app.post('/api/contacts/upload', (req, res) => {
+app.post('/api/contacts/sync-google', requireAdminAuth, async (req, res) => {
+  try {
+    const { url, replaceExisting } = req.body || {};
+    if (!url || typeof url !== 'string') {
+      return res.status(400).json({ status: 'error', error: 'Google Sheet/Drive URL is required' });
+    }
+    const parsed = await syncContactsFromGoogleUrl(url, Boolean(replaceExisting));
+    res.json({
+      status: 'ok',
+      importedCount: parsed.contacts.length,
+      skippedRows: parsed.skippedRows,
+      totalStored: uploadedContacts.size,
+      detectedNameCol: parsed.detectedNameCol,
+      detectedPhoneCol: parsed.detectedPhoneCol
+    });
+  } catch (err) {
+    res.status(500).json({ status: 'error', error: err.message });
+  }
+});
+
+app.post('/api/contacts/upload', requireAdminAuth, (req, res) => {
   try {
     const { csvText, replaceExisting } = req.body || {};
     if (!csvText || typeof csvText !== 'string') {
@@ -196,7 +333,7 @@ app.post('/api/contacts/upload', (req, res) => {
   }
 });
 
-app.get('/api/contacts', (req, res) => {
+app.get('/api/contacts', requireAdminAuth, (req, res) => {
   const lookup = req.query.phone ? normalizePhone10(req.query.phone) : null;
   if (lookup) {
     return res.json({ phone10: lookup, name: uploadedContacts.get(lookup) || null });
@@ -213,7 +350,7 @@ function addDebugLog(msg, data = null) {
   console.log(`[${entry.time}] ${msg}`, data ? JSON.stringify(data) : '');
 }
 
-app.get('/debug', (req, res) => {
+app.get('/debug', requireAdminAuth, (req, res) => {
   res.json({
     status: 'online',
     totalSessions: sessions.size,
@@ -222,7 +359,7 @@ app.get('/debug', (req, res) => {
 });
 
 // Comprehensive Lead Intelligence Endpoint
-app.get('/api/leads', (req, res) => {
+app.get('/api/leads', requireAdminAuth, (req, res) => {
   const allLeads = [];
   for (const [phone, sess] of sessions.entries()) {
     const lastMsg = sess.history && sess.history.length > 0 ? sess.history[sess.history.length - 1] : null;

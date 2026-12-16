@@ -608,6 +608,31 @@ function parseCsvContacts(csvText = '') {
   };
 }
 
+/**
+ * Converts a Google Sheets or Google Drive sharing URL into a direct CSV download URL.
+ * @param {string} url
+ * @returns {string}
+ */
+function convertGoogleUrlToCsv(url = '') {
+  const raw = String(url).trim();
+  // Google Sheets: https://docs.google.com/spreadsheets/d/SHEET_ID/edit...
+  const sheetMatch = raw.match(/docs\.google\.com\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+  if (sheetMatch) {
+    const sheetId = sheetMatch[1];
+    // If already an export or pub?output=csv URL, keep it
+    if (/output=csv|format=csv/i.test(raw)) return raw;
+    const gidMatch = raw.match(/[?#&]gid=(\d+)/);
+    const gidParam = gidMatch ? `&gid=${gidMatch[1]}` : '';
+    return `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv${gidParam}`;
+  }
+  // Google Drive file: https://drive.google.com/file/d/FILE_ID/view...
+  const driveMatch = raw.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/);
+  if (driveMatch) {
+    return `https://drive.google.com/uc?export=download&id=${driveMatch[1]}`;
+  }
+  return raw;
+}
+
 module.exports = {
   getISTTimeInfo,
   cleanHumanName,
@@ -617,6 +642,7 @@ module.exports = {
   handleDeterministicFallback,
   detectCustomerLanguage,
   normalizePhone10,
-  parseCsvContacts
+  parseCsvContacts,
+  convertGoogleUrlToCsv
 };
 
