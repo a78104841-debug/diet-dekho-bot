@@ -137,12 +137,14 @@ async function syncContactsFromGoogleUrl(rawUrl, replaceExisting = false) {
     uploadedContacts.clear();
   }
   for (const c of parsed.contacts) {
-    uploadedContacts.set(c.phone10, c.name);
+    uploadedContacts.set(c.phone10, { name: c.name, email: c.email || null, city: c.city || null });
     for (const [sessPhone, sess] of sessions.entries()) {
       if (normalizePhone10(sessPhone) === c.phone10) {
         sess.leadData = sess.leadData || {};
         sess.leadData.csvName = c.name;
         sess.leadData.name = c.name;
+        if (c.email) sess.leadData.email = c.email;
+        if (c.city) sess.leadData.city = c.city;
         sess.leadData.confirmedNameInChat = true;
       }
     }
@@ -306,13 +308,15 @@ app.post('/api/contacts/upload', requireAdminAuth, (req, res) => {
       uploadedContacts.clear();
     }
     for (const c of parsed.contacts) {
-      uploadedContacts.set(c.phone10, c.name);
+      uploadedContacts.set(c.phone10, { name: c.name, email: c.email || null, city: c.city || null });
       // Also update active session in memory if already chatting
       for (const [sessPhone, sess] of sessions.entries()) {
         if (normalizePhone10(sessPhone) === c.phone10) {
           sess.leadData = sess.leadData || {};
           sess.leadData.csvName = c.name;
           sess.leadData.name = c.name;
+          if (c.email) sess.leadData.email = c.email;
+          if (c.city) sess.leadData.city = c.city;
           sess.leadData.confirmedNameInChat = true;
         }
       }
@@ -336,7 +340,10 @@ app.post('/api/contacts/upload', requireAdminAuth, (req, res) => {
 app.get('/api/contacts', requireAdminAuth, (req, res) => {
   const lookup = req.query.phone ? normalizePhone10(req.query.phone) : null;
   if (lookup) {
-    return res.json({ phone10: lookup, name: uploadedContacts.get(lookup) || null });
+    const entry = uploadedContacts.get(lookup);
+    if (!entry) return res.json({ phone10: lookup, name: null, email: null, city: null });
+    if (typeof entry === 'string') return res.json({ phone10: lookup, name: entry, email: null, city: null });
+    return res.json({ phone10: lookup, name: entry.name || null, email: entry.email || null, city: entry.city || null });
   }
   res.json({ totalContacts: uploadedContacts.size });
 });
@@ -572,11 +579,16 @@ app.post('/webhook', async (req, res) => {
     // 2. Confirmed name given by customer in chat
     // 3. NEVER use WhatsApp senderName in NeoDove CRM or bot replies
     const phone10 = normalizePhone10(senderPhone);
-    const csvUploadedName = uploadedContacts.get(phone10);
+    const rawCsvEntry = uploadedContacts.get(phone10);
+    const csvUploadedName = typeof rawCsvEntry === 'string' ? rawCsvEntry : rawCsvEntry?.name;
+    const csvUploadedEmail = typeof rawCsvEntry === 'object' ? rawCsvEntry?.email : null;
+    const csvUploadedCity = typeof rawCsvEntry === 'object' ? rawCsvEntry?.city : null;
 
     if (csvUploadedName) {
       session.leadData.csvName = csvUploadedName;
       session.leadData.name = csvUploadedName;
+      if (csvUploadedEmail) session.leadData.email = csvUploadedEmail;
+      if (csvUploadedCity) session.leadData.city = csvUploadedCity;
       session.leadData.confirmedNameInChat = true;
       console.log(`📋 [CSV Name Matched] Using uploaded Finbite CSV name "${csvUploadedName}" for ${senderPhone}`);
     } else if (senderName && typeof senderName === 'string' && senderName.trim().length > 0) {
@@ -589,18 +601,34 @@ app.post('/webhook', async (req, res) => {
 
     cancelFollowup(senderPhone, session, saveSessionsToDisk);
 
+    // Re-opt-in Guard: If an opted-out user replies "START", reactivate and send Step 1 welcome
+    const normalizedInput = incomingText.trim().toLowerCase();
+    if (normalizedInput === 'start' && session.leadData?.lead_stage === 'opted_out') {
+      console.log(`✅ [Re-Opt-In START] User ${senderPhone} replied START. Reactivating session.`);
+      session.leadData.lead_stage = 'fresh_lead';
+      session.history = [];
+    }
+
     // Native Opt-Out Guard: Only treat "NO" as opt-out on initial broadcast button click or turn 0.
     // If user is already chatting (e.g. answering "Do you have medical conditions? -> No"), do NOT suppress!
-    const normalizedInput = incomingText.trim().toLowerCase();
     const isExplicitOptOut = normalizedInput === 'stop' || normalizedInput === 'unsubscribe';
     const isBroadcastNo = (normalizedInput === 'no' || normalizedInput === 'nahi') &&
                           (body.data?.messageType === 'button' || session.history.length === 0);
 
     if (isExplicitOptOut || isBroadcastNo) {
-      console.log(`[Opt-Out] User ${senderPhone} replied "${incomingText}". Finbite handles opt-out natively. Suppressing AI reply.`);
+      console.log(`[Opt-Out] User ${senderPhone} replied "${incomingText}". Sending official unsubscribe + WhatsApp Channel message.`);
       session.leadData = session.leadData || {};
       session.leadData.lead_stage = 'opted_out';
       session.followupPending = false;
+      session.followupDueAt = null;
+
+      const optOutMsg = `You have been *unsubscribed* from Diet Dekho messages.\nYou will no longer receive updates from us.\nIf you wish to receive messages again in the future, reply *START*.\n\nYou may still choose to follow our official WhatsApp Channel for general health tips and updates:- https://whatsapp.com/channel/0029VbA0kswFcowDebUt2t0r\n\nThank you.`;
+
+      session.history.push({ role: 'user', text: incomingText });
+      session.history.push({ role: 'model', text: optOutMsg });
+      session.lastUpdated = new Date();
+
+      await sendWhatsAppMessage(senderPhone, optOutMsg);
       saveSessionsToDisk();
       return;
     }
@@ -782,7 +810,7 @@ app.post('/webhook', async (req, res) => {
     const hasAlreadySharedVitals = Boolean(session.leadData?.current_weight || session.leadData?.height || session.leadData?.age);
     const hasActiveHistory = Array.isArray(session.history) && session.history.length > 0;
 
-    if ((normalizedInput === 'yes' || normalizedInput === 'haan') && !isCallAlreadyBooked && !hasAlreadySharedVitals && !hasActiveHistory) {
+    if ((normalizedInput === 'yes' || normalizedInput === 'haan' || normalizedInput === 'start') && !isCallAlreadyBooked && !hasAlreadySharedVitals && !hasActiveHistory) {
       console.log(`⚡ [Fast-Path YES] Initial broadcast response asking for Age, Weight & Height for ${senderPhone}...`);
       session.leadData = session.leadData || {};
       session.leadData.goal = 'Weight Loss';
@@ -893,20 +921,21 @@ app.post('/webhook', async (req, res) => {
       const isHinglish = !hasDevanagari && hasHinglish;
       const isEnglish = !isHindi && !isHinglish;
 
+      const WA_CHANNEL_URL = 'https://whatsapp.com/channel/0029VbA0kswFcowDebUt2t0r';
       let closeReply;
       if (isBudgetObjection && !isHardRejection) {
         if (isEnglish) {
-          closeReply = `No problem at all, I completely understand! Our 10-minute health assessment call is completely free with zero obligation to join. If you would like free basic guidance on your routine, feel free to let us know—otherwise, you can follow our Instagram @dietdekho for free daily home-cooked diet tips and recipes. Have a wonderful day!`;
+          closeReply = `No problem at all, I completely understand! Our 10-minute health assessment call is completely free with zero obligation to join. If you would like free basic guidance on your routine, feel free to let us know—otherwise, you can join our official WhatsApp Channel (${WA_CHANNEL_URL}) and follow @dietdekho on Instagram for free daily home-cooked diet tips and recipes. Have a wonderful day!`;
         } else if (isHinglish) {
-          closeReply = `Koi baat nahi ji, main aapki baat bilkul samajhti hoon. Waise hamari 10-minute ki health assessment call bilkul free hai—isme join karne ka koi pressure nahi hota. Agar aap chahein to free guidance ke liye call le sakte hain, warna aap hamare Instagram @dietdekho par daily free home diet tips aur recipes follow kar sakte hain. Have a great day!`;
+          closeReply = `Koi baat nahi ji, main aapki baat bilkul samajhti hoon. Waise hamari 10-minute ki health assessment call bilkul free hai—isme join karne ka koi pressure nahi hota. Agar aap chahein to free guidance ke liye call le sakte hain, warna aap hamare official WhatsApp Channel (${WA_CHANNEL_URL}) aur Instagram @dietdekho par daily free home diet tips aur recipes follow kar sakte hain. Have a great day!`;
         } else {
-          closeReply = `कोई बात नहीं जी, मैं आपकी बात बिल्कुल समझती हूँ। वैसे हमारी 10-मिनट की हेल्थ असेसमेंट कॉल पूरी तरह निःशुल्क (Free) है—इसमें प्लान जॉइन करने की कोई ज़बरदस्ती नहीं होती। अगर आप चाहें तो फ्री गाइडेंस के लिए कॉल पर बात कर सकते हैं, वरना आप हमारे Instagram @dietdekho पर रोज़ाना फ्री होम डाइट टिप्स और रेसिपीज फॉलो कर सकते हैं। आपका दिन शुभ रहे!`;
+          closeReply = `कोई बात नहीं जी, मैं आपकी बात बिल्कुल समझती हूँ। वैसे हमारी 10-मिनट की हेल्थ असेसमेंट कॉल पूरी तरह निःशुल्क (Free) है—इसमें प्लान जॉइन करने की कोई ज़बरदस्ती नहीं होती। अगर आप चाहें तो फ्री गाइडेंस के लिए कॉल पर बात कर सकते हैं, वरना आप हमारे आधिकारिक WhatsApp Channel (${WA_CHANNEL_URL}) और Instagram @dietdekho पर रोज़ाना फ्री होम डाइट टिप्स और रेसिपीज फॉलो कर सकते हैं। आपका दिन शुभ रहे!`;
         }
       } else {
         if (isEnglish) {
-          closeReply = `No problem at all! You can follow our Instagram handle @dietdekho for daily healthy home recipes and wellness tips. Have a wonderful day!`;
+          closeReply = `No problem at all! You can join our official WhatsApp Channel (${WA_CHANNEL_URL}) and follow @dietdekho on Instagram for daily healthy home recipes and wellness tips. Have a wonderful day!`;
         } else {
-          closeReply = `बिल्कुल, कोई बात नहीं जी! आप हमारे Instagram handle @dietdekho पर फ्री डाइट टिप्स और घर के खाने की हेल्दी रेसिपीज फॉलो कर सकते हैं। आपका दिन शुभ रहे।`;
+          closeReply = `बिल्कुल, कोई बात नहीं जी! आप हमारे आधिकारिक WhatsApp Channel (${WA_CHANNEL_URL}) और Instagram @dietdekho पर फ्री डाइट टिप्स और घर के खाने की हेल्दी रेसिपीज फॉलो कर सकते हैं। आपका दिन शुभ रहे।`;
         }
       }
 
@@ -1049,6 +1078,21 @@ app.post('/webhook', async (req, res) => {
       cleanReplyText = callTime
         ? `डाइट देखो में भुगतान (Payment) की आधिकारिक प्रक्रिया और पेमेंट लिंक हमारे सीनियर हेल्थ काउंसलर 10-मिनट की कंसल्टेशन कॉल पर ही सुरक्षित रूप से साझा करते हैं। आपकी कॉल ${callTime} के लिए शेड्यूल्ड है, उसी समय काउंसलर आपको आधिकारिक लिंक प्रदान करेंगे।`
         : `डाइट देखो में भुगतान (Payment) की आधिकारिक प्रक्रिया और पेमेंट लिंक हमारे सीनियर हेल्थ काउंसलर 10-मिनट की कंसल्टेशन कॉल पर ही सुरक्षित रूप से साझा करते हैं। क्या आज का समय सही रहेगा?`;
+    }
+
+    // Append WhatsApp Channel invite whenever appointment is newly booked
+    const WA_CHANNEL_LINK = 'https://whatsapp.com/channel/0029VbA0kswFcowDebUt2t0r';
+    const isNewlyBooked = Boolean(
+      (leadData?.lead_stage === 'appointment_booked' || session.leadData?.lead_stage === 'appointment_booked' || leadData?.preferred_call_time) &&
+      !session.leadData?.channelInviteSent
+    );
+    if (isNewlyBooked && cleanReplyText && !cleanReplyText.includes('whatsapp.com/channel')) {
+      const lang = session.leadData?.language || 'en';
+      const channelInviteLine = lang === 'en'
+        ? `\n\nMeanwhile, feel free to join our official WhatsApp Channel for daily healthy home recipes and tips: ${WA_CHANNEL_LINK}`
+        : `\n\nकॉल से पहले आप हमारे आधिकारिक WhatsApp Channel से जुड़कर रोज़ाना घर के खाने की हेल्दी रेसिपीज़ पा सकते हैं: ${WA_CHANNEL_LINK}`;
+      cleanReplyText += channelInviteLine;
+      session.leadData.channelInviteSent = true;
     }
 
     // Update conversation history

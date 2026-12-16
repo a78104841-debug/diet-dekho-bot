@@ -51,6 +51,8 @@ async function pushLeadToNeoDove(leadData = {}, phone, isUpdate = false) {
   const payload = {
     name: displayName,
     mobile: mobileNum,
+    email: leadData.email || '',
+    "Email": leadData.email || '',
     city: leadData.city || '',
     source: 'WhatsApp Assistant (Diet Dekho)',
     goal: goalVal,

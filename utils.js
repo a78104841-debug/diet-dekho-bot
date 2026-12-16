@@ -581,6 +581,13 @@ function parseCsvContacts(csvText = '') {
     });
   }
 
+  let emailIdx = lowerHeaders.findIndex(h => ['email', 'e-mail', 'email id', 'email address', 'mail'].includes(h));
+  if (emailIdx === -1) {
+    emailIdx = lowerHeaders.findIndex(h => h.includes('email'));
+  }
+
+  let cityIdx = lowerHeaders.findIndex(h => ['city', 'location', 'town'].includes(h));
+
   const contacts = [];
   let skippedRows = 0;
 
@@ -588,12 +595,21 @@ function parseCsvContacts(csvText = '') {
     const cells = parseCsvLine(lines[i]);
     const rawPhone = phoneIdx >= 0 ? (cells[phoneIdx] || '') : '';
     const rawName = nameIdx >= 0 ? (cells[nameIdx] || '') : '';
+    const rawEmail = emailIdx >= 0 ? (cells[emailIdx] || '') : '';
+    const rawCity = cityIdx >= 0 ? (cells[cityIdx] || '') : '';
 
     const phone10 = normalizePhone10(rawPhone);
     const cleanName = rawName.replace(/\s+/g, ' ').trim();
+    const cleanEmail = rawEmail.trim();
+    const cleanCity = rawCity.replace(/\s+/g, ' ').trim();
 
     if (phone10.length === 10 && cleanName.length > 0) {
-      contacts.push({ phone10, name: cleanName });
+      contacts.push({
+        phone10,
+        name: cleanName,
+        email: cleanEmail || null,
+        city: cleanCity || null
+      });
     } else {
       skippedRows++;
     }
@@ -604,7 +620,8 @@ function parseCsvContacts(csvText = '') {
     totalRows: lines.length - 1,
     skippedRows,
     detectedNameCol: nameIdx >= 0 ? headers[nameIdx] : null,
-    detectedPhoneCol: phoneIdx >= 0 ? headers[phoneIdx] : null
+    detectedPhoneCol: phoneIdx >= 0 ? headers[phoneIdx] : null,
+    detectedEmailCol: emailIdx >= 0 ? headers[emailIdx] : null
   };
 }
 
